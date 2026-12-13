@@ -5,17 +5,20 @@ on:
     tags:
     - '*'
 
+permissions:
+  contents: write
+
 jobs:
   create_release:
     runs-on: windows-2019
     steps:
-    - uses: actions/checkout@v7
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       with:
         fetch-depth: 0
         submodules: recursive
     - name: "Get previous tag"
       id: previoustag
-      uses: "WyriHaximus/github-action-get-previous-tag@v2"
+      uses: "WyriHaximus/github-action-get-previous-tag@83f26fea93bc7efcbca2eb5591f5eaaf66b8f206" # v2
     - name: "Install requirements"
       run: |
        python -m pip install --upgrade "pip<25.3" "pip-tools==7.4.0"
@@ -25,14 +28,14 @@ jobs:
       run: |
        pyinstaller --onefile --icon=updater.ico updater.py
     - name: "Archive release"
-      uses: thedoctor0/zip-release@master
+      uses: thedoctor0/zip-release@a24011d8d445e4da5935a7e73c1f98e22a439464 # master
       with:
         type: 'zip'
         path: dist/
         filename: 'updater.zip'
     - name: "Release"
-      uses: ncipollo/release-action@v1
+      uses: ncipollo/release-action@339a81892b84b4eeb0f6e744e4574d79d0d9b8dd # v1
       with:
         tag: ${{ steps.previoustag.outputs.tag }}
         artifacts: updater.zip
-        token: ${{ secrets.API_TOKEN_GITHUB }}
+        token: ${{ github.token }}
