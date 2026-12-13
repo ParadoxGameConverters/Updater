@@ -2,18 +2,74 @@ name: "Build and test"
 
 on:
   pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest, [self-hosted, Linux], [self-hosted, windows-server-2016]]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-    - uses: actions/checkout@v7
-      with:
-        submodules: recursive
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+    - name: "Create executable with pyinstaller"
+      shell: bash
+      run: |
+        python3 -m venv venv
+        if [ "$RUNNER_OS" == "Windows" ]; then
+          source venv/Scripts/activate
+        else
+          source venv/bin/activate
+        fi
+        python3 -m pip install --upgrade "pip<25.3" "pip-tools==7.4.0"
+        python3 -m piptools compile -o requirements.txt pyproject.toml
+        python3 -m pip install -r requirements.txt
+        pyinstaller --onefile --icon=updater.ico updater.py
+    - name: "Run unit tests"
+      shell: bash
+      run: |
+        if [ "$RUNNER_OS" == "Windows" ]; then
+          source venv/Scripts/activate
+        else
+          source venv/bin/activate
+        fi
+        python -m unittest discover -s tests -v
+    - name: "Check if updater works correctly"
+      run: |
+        mkdir Release
+        mkdir -p Release/Updater
+        mv dist/* Release/Updater/
+        mkdir -p Release/ImperatorToCK3
+        mv Release/Updater Release/Updater-running
+        cd Release/Updater-running
+        if [ "$RUNNER_OS" == "Windows" ]; then
+          ./updater.exe "https://github.com/ParadoxGameConverters/ImperatorToCK3/releases/download/6.1.3/ImperatorToCK3-win-x64.zip" "ImperatorToCK3/"
+        elif [ "$RUNNER_OS" == "macOS" ]; then
+          ./updater "https://github.com/ParadoxGameConverters/ImperatorToCK3/releases/download/6.1.3/ImperatorToCK3-osx-x64.tgz" "ImperatorToCK3/"
+        elif [ "$RUNNER_OS" == "Linux" ]; then
+          ./updater "https://github.com/ParadoxGameConverters/ImperatorToCK3/releases/download/6.1.3/ImperatorToCK3-linux-x64.tgz" "ImperatorToCK3/"
+        else
+          echo "Unknown OS: $RUNNER_OS"
+          exit 1
+        fi
+      shell: bash
+
+  build-self-hosted:
+    if: github.event_name != 'pull_request'  # persistent machines only build reviewed code
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [[self-hosted, Linux], [self-hosted, windows-server-2016]]
+    runs-on: ${{ matrix.os }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
     - name: "Create executable with pyinstaller"
       shell: bash
       run: |
@@ -37,8 +93,6 @@ jobs:
         cd Release/Updater-running
         if [ "$RUNNER_OS" == "Windows" ]; then
           ./updater.exe "https://github.com/ParadoxGameConverters/ImperatorToCK3/releases/download/6.1.3/ImperatorToCK3-win-x64.zip" "ImperatorToCK3/"
-        elif [ "$RUNNER_OS" == "macOS" ]; then
-          ./updater "https://github.com/ParadoxGameConverters/ImperatorToCK3/releases/download/6.1.3/ImperatorToCK3-osx-x64.tgz" "ImperatorToCK3/"
         elif [ "$RUNNER_OS" == "Linux" ]; then
           ./updater "https://github.com/ParadoxGameConverters/ImperatorToCK3/releases/download/6.1.3/ImperatorToCK3-linux-x64.tgz" "ImperatorToCK3/"
         else

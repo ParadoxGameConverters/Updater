@@ -5,16 +5,21 @@ on:
     branches:
       - main
 
+permissions:
+  contents: read
+
 jobs:
   bump_tag:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v7
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       with:
         fetch-depth: 2
         persist-credentials: false
     - name: "Bump version and push tag"
-      uses: anothrNick/github-tag-action@master
+      uses: anothrNick/github-tag-action@4ed44965e0db8dab2b466a16da04aec3cc312fd8 # master
       env:
+        # A personal access token is required here: a tag pushed with GITHUB_TOKEN
+        # does not trigger the create_release.yml workflow.
         GITHUB_TOKEN: ${{ secrets.API_TOKEN_GITHUB }}
         DEFAULT_BUMP: none
