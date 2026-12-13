@@ -136,3 +136,4 @@ TESTDIR/
 
 # Poetry stuff
 poetry.lock
+.github/copilot-instructions.md
