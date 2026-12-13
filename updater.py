@@ -15,19 +15,21 @@ import cgi
 import pathlib
 
 
-# Change working directory to updater.exe's directory.
-# The if below determines whether the app is a script file or frozen exe.
+# Where the updater runs from. main() changes the working directory to it,
+# so importing this module has no side effects.
 if getattr(sys, 'frozen', False):
     running_updater_dir = os.path.dirname(sys.executable)
-elif __file__:
+else:
     running_updater_dir = os.path.dirname(__file__)
-os.chdir(running_updater_dir)
 
 
 # Logging configuration: log to file and console.
 LOG_FILE_NAME = 'updater.log'
-logging.basicConfig(filename=LOG_FILE_NAME, encoding='utf-8', level=logging.DEBUG)
-logging.getLogger().addHandler(logging.StreamHandler(sys.stdout))
+
+
+def configure_logging():
+    logging.basicConfig(filename=LOG_FILE_NAME, encoding='utf-8', level=logging.DEBUG)
+    logging.getLogger().addHandler(logging.StreamHandler(sys.stdout))
 
 
 # Characters that cannot appear in a file name on Windows.
@@ -93,8 +95,13 @@ def download_archive(url: str):
             shutil.copyfileobj(remotefile, archive_file)
 
     actual_size = os.path.getsize(archive_filename)
-    if expected_size is not None and actual_size != int(expected_size):
-        reject(f'Downloaded archive is incomplete: expected {expected_size} bytes, got {actual_size}.')
+    if expected_size is not None:
+        try:
+            expected_size = int(expected_size)
+        except ValueError:
+            reject(f'Download response has an invalid Content-Length: {expected_size!r}')
+        if actual_size != expected_size:
+            reject(f'Downloaded archive is incomplete: expected {expected_size} bytes, got {actual_size}.')
 
     return archive_filename
 
@@ -121,16 +128,12 @@ def member_path(root: str, member_name: str):
 def verify_tar_members(archive_filename: str, root: str):
     with tarfile.open(archive_filename) as archive:
         for member in archive.getmembers():
-            path = member_path(root, member.name)
-            if member.isdev() or member.isfifo():
-                reject(f'Archive member {member.name!r} is not a regular file, directory or link.')
-            if member.issym():
-                link_path = os.path.realpath(os.path.join(os.path.dirname(path), member.linkname))
-                if not is_inside(root, link_path):
-                    reject(f'Symlink {member.name!r} points outside {root}.')
-            elif member.islnk():
-                if not is_inside(root, member_path(root, member.linkname)):
-                    reject(f'Hard link {member.name!r} points outside {root}.')
+            member_path(root, member.name)
+            # Converter releases are plain files and directories. Refusing links and
+            # special files also closes link-chain tricks that depend on how recent
+            # the local tarfile extraction filter is.
+            if not (member.isfile() or member.isdir()):
+                reject(f'Archive member {member.name!r} is not a regular file or directory.')
 
 
 def verify_zip_members(archive_filename: str, root: str):
@@ -140,12 +143,21 @@ def verify_zip_members(archive_filename: str, root: str):
 
 
 def verify_archive_members(archive_filename: str, target_directory: str):
-    """Rejects archive members that would be written outside the target directory."""
+    """Rejects archives that would write outside the target directory.
+
+    Runs before the converter folder is cleared, so a rejected archive never
+    destroys an existing installation.
+    """
     root = os.path.realpath(target_directory)
     if tarfile.is_tarfile(archive_filename):
+        if not hasattr(tarfile, 'data_filter'):
+            reject(f'Python {sys.version.split()[0]} cannot extract tarballs safely; '
+                   'Python 3.11.4 or newer is required.')
         verify_tar_members(archive_filename, root)
     elif zipfile.is_zipfile(archive_filename):
         verify_zip_members(archive_filename, root)
+    else:
+        reject(f'Unsupported archive format: {archive_filename}')
 
 
 def backup_config(backend_folder: str):
@@ -193,17 +205,11 @@ def extract_archive(archive_filename: str):
     logging.info(f'Extracting archive {archive_filename}...')
     
     target_directory = os.path.abspath('../')
-    verify_archive_members(archive_filename, target_directory)
-
     if tarfile.is_tarfile(archive_filename):
-        try:
-            # The "data" filter rejects absolute paths, ".." components and escaping links.
-            shutil.unpack_archive(archive_filename, target_directory, filter='data')
-        except TypeError:
-            # Python < 3.11.4 has no extraction filters; verify_archive_members covered that.
-            shutil.unpack_archive(archive_filename, target_directory)
+        # The "data" filter is the authoritative guard for tarballs.
+        shutil.unpack_archive(archive_filename, target_directory, filter='data')
     else:
-        # zipfile accepts no extraction filter; verify_archive_members validated the members.
+        # zipfile accepts no extraction filter; verify_archive_members checked the members.
         shutil.unpack_archive(archive_filename, target_directory)
 
 
@@ -224,23 +230,33 @@ def open_frontend():
         Popen(["./ConverterFrontend"], close_fds=True, **kwargs)
 
 
-# First argument: URL of converter release .zip to download
-# Second argument: name of converter backend folder
-if len(sys.argv) != 3:
-    logging.error('Incorrect number of arguments! Should be 2.')
-    sys.exit(1)
+def main():
+    os.chdir(running_updater_dir)
+    configure_logging()
 
-converterZipURL = sys.argv[1]
-converterBackendFolder = sys.argv[2]
-if not os.path.isdir(os.path.join('..', converterBackendFolder)):
-    logging.error('Converter backend folder {0} does not exist!'.format(converterBackendFolder))
-    sys.exit(2)
+    # First argument: URL of converter release .zip to download
+    # Second argument: name of converter backend folder
+    if len(sys.argv) != 3:
+        logging.error('Incorrect number of arguments! Should be 2.')
+        sys.exit(1)
 
-archive_filename = download_archive(converterZipURL)
-backup_config(converterBackendFolder)
-clear_converter_folder()
-extract_archive(archive_filename)
-restore_config(converterBackendFolder)
-logging.info('Update completed successfully!')
-open_frontend()
-sys.exit(0)
+    converterZipURL = sys.argv[1]
+    converterBackendFolder = sys.argv[2]
+    if not os.path.isdir(os.path.join('..', converterBackendFolder)):
+        logging.error('Converter backend folder {0} does not exist!'.format(converterBackendFolder))
+        sys.exit(2)
+
+    archive_filename = download_archive(converterZipURL)
+    # Validate before anything is deleted, so a rejected archive leaves the installation intact.
+    verify_archive_members(archive_filename, os.path.abspath('../'))
+    backup_config(converterBackendFolder)
+    clear_converter_folder()
+    extract_archive(archive_filename)
+    restore_config(converterBackendFolder)
+    logging.info('Update completed successfully!')
+    open_frontend()
+    sys.exit(0)
+
+
+if __name__ == '__main__':
+    main()

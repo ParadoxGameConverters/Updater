@@ -1,10 +1,10 @@
 """Offline regression tests for the updater's download and extraction hardening.
 
-updater.py runs its update sequence at import time, so it is loaded with exec()
-using an argument list that fails the argument-count check. That check runs before
-any file is downloaded, deleted or extracted, and exits the module with code 1.
+updater.py only runs when executed as a script (``if __name__ == '__main__'``),
+so it can be imported here without downloading, deleting or exiting anything.
 """
 
+import importlib.util
 import io
 import logging
 import os
@@ -19,50 +19,29 @@ from urllib.request import Request
 
 UPDATER_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'updater.py')
 
-_NAMESPACE = None
+_MODULE = None
 
 
 def load_updater():
-    """Executes updater.py far enough to get its functions, then returns its namespace."""
-    global _NAMESPACE
-    if _NAMESPACE is not None:
-        return _NAMESPACE
-
-    with open(UPDATER_PATH, encoding='utf-8') as updater_file:
-        source = updater_file.read()
-
-    namespace = {'__name__': 'updater_under_test', '__file__': UPDATER_PATH}
-    original_argv = sys.argv
-    original_cwd = os.getcwd()
-    # updater.py configures the root logger at import time; keep that out of the tests.
-    root_logger = logging.getLogger()
-    original_handlers = list(root_logger.handlers)
-    original_level = root_logger.level
-    try:
-        sys.argv = [UPDATER_PATH]
-        try:
-            exec(compile(source, UPDATER_PATH, 'exec'), namespace)
-        except SystemExit as e:
-            if e.code != 1:
-                raise AssertionError(f'updater.py exited with {e.code} while loading') from e
-        else:
-            raise AssertionError('updater.py did not stop at the argument-count check')
-    finally:
-        sys.argv = original_argv
-        os.chdir(original_cwd)
-        root_logger.handlers = original_handlers
-        root_logger.setLevel(original_level)
-
-    _NAMESPACE = namespace
-    return namespace
+    """Imports updater.py as a module."""
+    global _MODULE
+    if _MODULE is None:
+        spec = importlib.util.spec_from_file_location('updater_under_test', UPDATER_PATH)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _MODULE = module
+    return _MODULE
 
 
 def write_tar(path, members):
-    """members: iterable of (name, payload, kind), kind being file/sym/lnk/fifo."""
+    """members: iterable of (name, payload, kind), kind being file/dir/sym/lnk/fifo."""
     with tarfile.open(path, 'w') as archive:
         for name, payload, kind in members:
             info = tarfile.TarInfo(name)
-            if kind == 'sym':
+            if kind == 'dir':
+                info.type = tarfile.DIRTYPE
+                archive.addfile(info)
+            elif kind == 'sym':
                 info.type = tarfile.SYMTYPE
                 info.linkname = payload
                 archive.addfile(info)
@@ -91,8 +70,8 @@ class UpdaterTestCase(unittest.TestCase):
         self.updater_dir = os.path.join(self.converter_root, 'Updater')
         os.makedirs(self.updater_dir)
 
-        self.original_updater_dir = self.updater['running_updater_dir']
-        self.updater['running_updater_dir'] = self.updater_dir
+        self.original_updater_dir = self.updater.running_updater_dir
+        self.updater.running_updater_dir = self.updater_dir
         self.addCleanup(self.restore_updater_dir)
 
         self.original_cwd = os.getcwd()
@@ -100,7 +79,7 @@ class UpdaterTestCase(unittest.TestCase):
         self.addCleanup(os.chdir, self.original_cwd)
 
     def restore_updater_dir(self):
-        self.updater['running_updater_dir'] = self.original_updater_dir
+        self.updater.running_updater_dir = self.original_updater_dir
 
     def unique_name(self, suffix):
         return f'updater-test-{uuid.uuid4().hex}{suffix}'
@@ -112,10 +91,18 @@ class UpdaterTestCase(unittest.TestCase):
         updater_dir = os.path.realpath(self.updater_dir)
         self.assertEqual(os.path.dirname(path), updater_dir)
 
+    def verify(self, archive_path):
+        self.updater.verify_archive_members(archive_path, os.path.abspath('../'))
+
+    def extract(self, archive_path):
+        """Runs the same order as main(): validate, then unpack."""
+        self.verify(archive_path)
+        self.updater.extract_archive(archive_path)
+
 
 class ArchiveFilenameTests(UpdaterTestCase):
     def archive_path(self, content_disposition):
-        return self.updater['archive_path_from'](content_disposition)
+        return self.updater.archive_path_from(content_disposition)
 
     def test_benign_header_keeps_release_filename(self):
         path = self.archive_path('attachment; filename=ImperatorToCK3-linux-x64.tgz')
@@ -159,7 +146,7 @@ class ArchiveFilenameTests(UpdaterTestCase):
                     'file:///tmp/archive.tgz'):
             with self.subTest(url=url):
                 with self.assertRaises(ValueError):
-                    self.updater['download_archive'](url)
+                    self.updater.download_archive(url)
 
 
 class FakeResponse:
@@ -191,15 +178,17 @@ class FakeOpener:
 
 
 class DownloadTests(UpdaterTestCase):
-    def download(self, headers, body):
-        opener = FakeOpener(FakeResponse(headers, body))
-        self.updater['opener'] = opener
-        self.addCleanup(self.updater.__setitem__, 'opener', self.original_opener)
-        return self.updater['download_archive']('https://example.com/release.tgz')
-
     def setUp(self):
         super().setUp()
-        self.original_opener = self.updater['opener']
+        self.original_opener = self.updater.opener
+
+    def download(self, headers, body):
+        self.updater.opener = FakeOpener(FakeResponse(headers, body))
+        self.addCleanup(self.restore_opener)
+        return self.updater.download_archive('https://example.com/release.tgz')
+
+    def restore_opener(self):
+        self.updater.opener = self.original_opener
 
     def test_traversing_header_writes_inside_updater_dir(self):
         path = self.download({'Content-Disposition': 'attachment; filename="..\\..\\escaped.tgz"'}, b'payload')
@@ -223,18 +212,25 @@ class DownloadTests(UpdaterTestCase):
             self.download({'Content-Disposition': 'attachment; filename=release.tgz',
                            'Content-Length': '100'}, b'payload')
 
+    def test_malformed_content_length_is_rejected(self):
+        with self.assertRaises(ValueError) as raised:
+            self.download({'Content-Disposition': 'attachment; filename=release.tgz',
+                           'Content-Length': 'not-a-number'}, b'payload')
+
+        self.assertIn('Content-Length', str(raised.exception))
+
     def test_missing_content_disposition_is_rejected(self):
         with self.assertRaises(ValueError):
             self.download({}, b'payload')
 
     def test_redirect_downgrade_is_rejected(self):
-        handler = self.updater['HttpsOnlyRedirectHandler']()
+        handler = self.updater.HttpsOnlyRedirectHandler()
 
         with self.assertRaises(ValueError):
             handler.redirect_request(None, None, 302, '', {}, 'http://example.com/release.tgz')
 
     def test_redirect_to_https_is_followed(self):
-        handler = self.updater['HttpsOnlyRedirectHandler']()
+        handler = self.updater.HttpsOnlyRedirectHandler()
         request = Request('https://example.com/release.tgz')
 
         redirected = handler.redirect_request(request, None, 302, '', {}, 'https://example.com/release.tgz')
@@ -243,12 +239,10 @@ class DownloadTests(UpdaterTestCase):
 
 
 class ExtractionTests(UpdaterTestCase):
-    def extract(self, archive_path):
-        self.updater['extract_archive'](archive_path)
-
     def test_benign_tar_is_extracted(self):
         archive = os.path.join(self.updater_dir, 'release.tgz')
-        write_tar(archive, [('ConverterFrontend', b'binary', 'file'),
+        write_tar(archive, [('ImperatorToCK3', None, 'dir'),
+                            ('ConverterFrontend', b'binary', 'file'),
                             ('ImperatorToCK3/configuration.txt', b'config', 'file')])
 
         self.extract(archive)
@@ -290,7 +284,7 @@ class ExtractionTests(UpdaterTestCase):
 
         self.assert_not_written(target)
 
-    def test_tar_symlink_escape_is_rejected(self):
+    def test_tar_symlink_is_rejected(self):
         archive = os.path.join(self.updater_dir, 'release.tar')
         write_tar(archive, [('escape_link', '../../..', 'sym')])
 
@@ -299,12 +293,25 @@ class ExtractionTests(UpdaterTestCase):
 
         self.assert_not_written(os.path.join(self.converter_root, 'escape_link'))
 
-    def test_tar_hardlink_escape_is_rejected(self):
+    def test_tar_hardlink_is_rejected(self):
         archive = os.path.join(self.updater_dir, 'release.tar')
         write_tar(archive, [('hardlink', '../outside.txt', 'lnk')])
 
         with self.assertRaises(ValueError):
             self.extract(archive)
+
+    def test_tar_symlink_chain_is_rejected(self):
+        # d -> . and d/e -> .. each look contained on their own, but writing
+        # d/e/<file> walks the chain and lands outside the converter root.
+        archive = os.path.join(self.updater_dir, 'release.tar')
+        write_tar(archive, [('d', '.', 'sym'),
+                            ('d/e', '..', 'sym'),
+                            ('d/e/' + self.unique_name('.txt'), b'pwned', 'file')])
+
+        with self.assertRaises(ValueError):
+            self.extract(archive)
+
+        self.assertEqual(os.listdir(self.converter_root), ['Updater'])
 
     def test_tar_special_file_is_rejected(self):
         archive = os.path.join(self.updater_dir, 'release.tar')
@@ -335,6 +342,57 @@ class ExtractionTests(UpdaterTestCase):
 
         with self.assertRaises(ValueError):
             self.extract(archive)
+
+    def test_unknown_archive_format_is_rejected(self):
+        archive = os.path.join(self.updater_dir, 'release.zip')
+        with open(archive, 'wb') as archive_file:
+            archive_file.write(b'not an archive')
+
+        with self.assertRaises(ValueError):
+            self.extract(archive)
+
+
+class MainSequenceTests(UpdaterTestCase):
+    def setUp(self):
+        super().setUp()
+        self.original_download_archive = self.updater.download_archive
+        root_logger = logging.getLogger()
+        self.original_handlers = list(root_logger.handlers)
+        self.original_level = root_logger.level
+
+    def tearDown(self):
+        self.updater.download_archive = self.original_download_archive
+        root_logger = logging.getLogger()
+        root_logger.handlers = self.original_handlers
+        root_logger.setLevel(self.original_level)
+        super().tearDown()
+
+    def run_main_with(self, archive_path):
+        backend = 'ImperatorToCK3'
+        backend_dir = os.path.join(self.converter_root, backend)
+        os.makedirs(backend_dir)
+        sentinel = os.path.join(backend_dir, 'configuration.txt')
+        with open(sentinel, 'w', encoding='utf-8') as config_file:
+            config_file.write('existing settings')
+
+        self.updater.download_archive = lambda url: archive_path
+        original_argv = sys.argv
+        sys.argv = ['updater.py', 'https://example.com/release.tar', backend + '/']
+        self.addCleanup(setattr, sys, 'argv', original_argv)
+
+        with self.assertRaises(ValueError):
+            self.updater.main()
+
+        return sentinel
+
+    def test_rejected_archive_does_not_clear_the_converter(self):
+        archive = os.path.join(self.updater_dir, 'release.tar')
+        write_tar(archive, [('../../' + self.unique_name('.txt'), b'pwned', 'file')])
+
+        sentinel = self.run_main_with(archive)
+
+        self.assertTrue(os.path.exists(sentinel),
+                        'a rejected archive must not delete the existing installation')
 
 
 if __name__ == '__main__':
